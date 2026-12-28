@@ -13,6 +13,16 @@ use crate::events::{PropertyChange, WindowTitleWatcher};
 use crate::objects::{ProcessId, Target, Window};
 use crate::web::{self, perf};
 
+/// ARIA role of the omnibox icon when the omnibox is showing the page url.
+///
+/// Chromium gives the icon `Role::kPopUpButton` normally, and `Role::kImage` ("img") when the omnibox
+/// is being edited, is empty, or has suggestions open:
+/// <https://github.com/chromium/chromium/blob/159.0.8154.108/chrome/browser/ui/views/location_bar/location_icon_state_helper.cc#L141-L142>
+///
+/// UIA exposes `kPopUpButton` as "button":
+/// <https://github.com/chromium/chromium/blob/159.0.8154.108/ui/accessibility/platform/ax_platform_node_win.cc#L1359-L1361>
+const POPUP_BUTTON_ARIA_ROLE: &str = "button";
+
 /// Watches a browser (by PID) for tab changes. Changes should be reported as fast as possible.
 pub struct Watcher {
     processes: SmallHashMap<ProcessId, WindowTitleWatcher>,
@@ -182,6 +192,15 @@ impl Watcher {
         )?
         .to_string();
 
+        let omnibox_shows_page_url = icon_role == POPUP_BUTTON_ARIA_ROLE;
+
+        // Only omnibox changes pass a url. Skip them if the text may not be the page url, e.g. the user
+        // is typing: finding the document element searches Chrome's whole UIA tree, and doing that per
+        // keystroke makes typing lag. Title changes still fall through to the search below.
+        if url.is_some() && !omnibox_shows_page_url {
+            return Ok(());
+        }
+
         // Use the given url if available, otherwise get it from the omnibox.
         let url = if let Some(url) = url {
             url
@@ -194,13 +213,9 @@ impl Watcher {
             .to_string()
         };
 
-        // If a user types in the omnibox, the icon name will be "Search icon". Otherwise it seems to be "View site information" / "Not secure".
-        // This can be seen in https://github.com/chromium/chromium/blob/7cfb7a7ce147dc091f752943bd909238d1ad002b/chrome/browser/ui/views/location_bar/location_icon_view.cc#L271
-        // where if the icon role/name/desc changed depending on whether the textbox is editing or empty.
-        //
-        // So we have no false positives - but we can still have false negatives:
+        // The icon role has no false positives - but we can still have false negatives:
         // - e.g. user types in the omnibox, then switches to a different tab, then switches back to the original tab.
-        let new_url = if icon_role == "button" && !url.is_empty() {
+        let new_url = if omnibox_shows_page_url && !url.is_empty() {
             let omnibox_icon = extracted_elements.omnibox_icon.resolve()?;
             let icon_text = perf(
                 || unsafe { omnibox_icon.GetCurrentPropertyValue(UIA_NamePropertyId) },
